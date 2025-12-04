@@ -1,0 +1,495 @@
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, query, onSnapshot, doc, setDoc, updateDoc, deleteDoc } from 'firebase/firestore';
+import { BookOpen, HelpCircle, Lightbulb, Zap, Save, Trash2, Edit3, Loader2, AlertTriangle, MessageSquare, CheckCircle, GraduationCap, Trophy, Volume2, VolumeX, ListChecks, Layers } from 'lucide-react';
+
+// --- Global Firebase Configuration ---
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+// Daftar level pendidikan yang tersedia
+const LEVELS = [
+  { value: 'SD', label: 'Sekolah Dasar (SD)' },
+  { value: 'SMP', label: 'Sekolah Menengah Pertama (SMP)' },
+  { value: 'SMA', label: 'Sekolah Menengah Atas (SMA)' },
+  { value: 'Universitas', label: 'Universitas/Kuliah' },
+  { value: 'Umum', label: 'Umum/Dewasa' },
+];
+
+// --- TTS Helper Functions ---
+
+// Konversi Base64 ke ArrayBuffer
+const base64ToArrayBuffer = (base64) => {
+  const binaryString = atob(base64);
+  const len = binaryString.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  return bytes.buffer;
+};
+
+// Menulis string ke DataView (digunakan untuk header WAV)
+const writeString = (view, offset, str) => {
+  for (let i = 0; i < str.length; i++) {
+    view.setUint8(offset + i, str.charCodeAt(i));
+  }
+};
+
+// Mengonversi data PCM (Int16Array) menjadi blob WAV
+const pcmToWav = (pcm16, sampleRate) => {
+  const numChannels = 1;
+  const bitDepth = 16;
+  const bytesPerSample = bitDepth / 8;
+  const blockAlign = numChannels * bytesPerSample;
+  const byteRate = sampleRate * blockAlign;
+  const dataLength = pcm16.length * bytesPerSample;
+  const buffer = new ArrayBuffer(44 + dataLength);
+  const view = new DataView(buffer);
+  let offset = 0;
+
+  /* RIFF identifier */
+  writeString(view, offset, 'RIFF'); offset += 4;
+  /* file length */
+  view.setUint32(offset, 36 + dataLength, true); offset += 4;
+  /* RIFF type */
+  writeString(view, offset, 'WAVE'); offset += 4;
+  /* format chunk identifier */
+  writeString(view, offset, 'fmt '); offset += 4;
+  /* format chunk length */
+  view.setUint32(offset, 16, true); offset += 4;
+  /* sample format (1 for PCM) */
+  view.setUint16(offset, 1, true); offset += 2;
+  /* number of channels */
+  view.setUint16(offset, numChannels, true); offset += 2;
+  /* sample rate */
+  view.setUint32(offset, sampleRate, true); offset += 4;
+  /* byte rate (sample rate * block align) */
+  view.setUint32(offset, byteRate, true); offset += 4;
+  /* block align (num channels * bytes per sample) */
+  view.setUint16(offset, blockAlign, true); offset += 2;
+  /* bits per sample */
+  view.setUint16(offset, bitDepth, true); offset += 2;
+  /* data chunk identifier */
+  writeString(view, offset, 'data'); offset += 4;
+  /* data chunk length */
+  view.setUint32(offset, dataLength, true); offset += 4;
+
+  // Tulis data PCM
+  const float32Array = pcm16; 
+  for (let i = 0; i < float32Array.length; i++, offset += 2) {
+    // Data dari API adalah signed PCM 16-bit, gunakan setInt16
+    view.setInt16(offset, float32Array[i], true); 
+  }
+
+  return new Blob([view], { type: 'audio/wav' });
+};
+
+
+// Helper to handle API call retries (Exponential Backoff)
+async function fetchWithRetry(url, options, maxRetries = 5) {
+  for (let i = 0; i < maxRetries; i++) {
+    try {
+      const response = await fetch(url, options);
+      if (!response.ok) {
+        const errorBody = await response.text();
+        console.error(`[API ERROR] HTTP Status: ${response.status}`, errorBody);
+        throw new Error(`HTTP error! status: ${response.status}. Detail dicatat di konsol.`);
+      }
+      return await response.json();
+    } catch (error) {
+      console.warn(`[API FETCH] Percobaan ${i + 1} gagal:`, error.message);
+      if (i === maxRetries - 1) {
+        console.error("[API FETCH] Semua percobaan ulang gagal. Melempar error akhir.");
+        throw error;
+      }
+      const delay = Math.pow(2, i) * 1000 + Math.random() * 1000;
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
+}
+
+// Custom Toast/Notification component (replaces alert())
+const Toast = ({ message, type, onClose }) => (
+  <div className={`fixed bottom-4 right-4 p-4 rounded-lg shadow-xl text-white z-50 transition-opacity duration-300 ${message ? 'opacity-100' : 'opacity-0 pointer-events-none'} ${type === 'error' ? 'bg-red-600' : 'bg-green-600'}`}>
+    {message}
+    <button onClick={onClose} className="ml-4 font-bold">×</button>
+  </div>
+);
+
+const App = () => {
+  const [db, setDb] = useState(null);
+  const [auth, setAuth] = useState(null);
+  const [userId, setUserId] = useState(null);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  
+  // State Level Pengguna
+  const [userLevel, setUserLevel] = useState('SMA'); 
+  
+  const [topicIdea, setTopicIdea] = useState('');
+  
+  // State for new learning content
+  const [explanation, setExplanation] = useState('');
+  const [quizzes, setQuizzes] = useState(null);
+  const [analogy, setAnalogy] = useState('');
+  const [trivia, setTrivia] = useState('');
+  const [flashcards, setFlashcards] = useState(null); // State untuk Rangkuman Cepat
+  
+  const [loading, setLoading] = useState(false);
+  const [activeTab, setActiveTab] = useState('explanation');
+  const [savedLessons, setSavedLessons] = useState([]);
+  const [toastMessage, setToastMessage] = useState('');
+  const [toastType, setToastType] = useState('success');
+
+  // State baru untuk TTS
+  const [isTtsLoading, setIsTtsLoading] = useState(false);
+  const [audioPlayer, setAudioPlayer] = useState(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+
+  const showToast = (message, type = 'success') => {
+    setToastMessage(message);
+    setToastType(type);
+    setTimeout(() => setToastMessage(''), 4000);
+  };
+
+  // 1. Firebase Initialization and Authentication
+  useEffect(() => {
+    if (!firebaseConfig) {
+      console.error("[FIREBASE] Konfigurasi Firebase tidak ditemukan.");
+      return;
+    }
+
+    try {
+      const app = initializeApp(firebaseConfig);
+      const firestore = getFirestore(app);
+      const firebaseAuth = getAuth(app);
+      setDb(firestore);
+      setAuth(firebaseAuth);
+
+      onAuthStateChanged(firebaseAuth, async (user) => {
+        if (user) {
+          setUserId(user.uid);
+          console.log(`[AUTH] User berhasil terautentikasi: ${user.uid}`);
+        } else if (!initialAuthToken) {
+          console.log("[AUTH] Token kustom tidak ada. Mencoba masuk secara anonim.");
+          await signInAnonymously(firebaseAuth);
+        }
+        setIsAuthReady(true);
+      });
+
+      if (initialAuthToken && !firebaseAuth.currentUser) {
+        console.log("[AUTH] Mencoba masuk dengan token kustom...");
+        signInWithCustomToken(firebaseAuth, initialAuthToken)
+          .then(() => console.log("[AUTH] Masuk token kustom berhasil."))
+          .catch(error => {
+            console.error("[AUTH] Masuk token kustom gagal, mencoba anonim.", error);
+            signInAnonymously(firebaseAuth).catch(err => console.error("[AUTH] Masuk anonim gagal:", err));
+          });
+      }
+    } catch (e) {
+      console.error("[FIREBASE] Gagal inisialisasi Firebase:", e);
+      showToast("Gagal memuat Firebase. Periksa konfigurasi.", "error");
+    }
+  }, []);
+
+  // 2. Firestore Listener for Saved Lessons
+  useEffect(() => {
+    if (!db || !userId || !isAuthReady) return;
+
+    console.log(`[FIRESTORE] Mengaktifkan listener pelajaran tersimpan untuk user: ${userId}`);
+    
+    // Path for private user data: /artifacts/{appId}/users/{userId}/lessons
+    const userLessonsCollectionPath = `artifacts/${appId}/users/${userId}/lessons`;
+    const q = query(collection(db, userLessonsCollectionPath));
+
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const lessons = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setSavedLessons(lessons);
+      console.log(`[FIRESTORE] ${lessons.length} pelajaran dimuat.`);
+    }, (error) => {
+      console.error("[FIRESTORE] Error fetching lessons:", error);
+      showToast("Gagal mengambil pelajaran dari database.", "error");
+    });
+
+    return () => unsubscribe();
+  }, [db, userId, isAuthReady]);
+
+
+  // --- LLM API Calls (6 Learning Features + 1 TTS) ---
+
+  // Feature 1: Generate Detailed Explanation (Grounded Search)
+  const generateExplanation = useCallback(async () => {
+    if (!topicIdea.trim()) return showToast("Masukkan topik terlebih dahulu.", "error");
+    setLoading(true);
+    const currentTab = 'explanation';
+    setActiveTab(currentTab);
+    console.log(`[GEMINI] Memulai Penjelasan Mendalam... Tab aktif: ${currentTab}`);
+    
+    // Hentikan dan bersihkan audio player yang ada
+    if (audioPlayer) {
+        audioPlayer.pause();
+        setAudioPlayer(null);
+        setIsPlaying(false);
+    }
+    // Clear derived content
+    setQuizzes(null);
+    setAnalogy('');
+    setTrivia('');
+    setFlashcards(null);
+
+    const systemPrompt = `Bertindak sebagai tutor ahli. Tulis penjelasan yang rinci, panjang, dan menarik (sekitar 300 kata) tentang topik yang diberikan. Gunakan bahasa Indonesia formal, jelas, dan menarik. Sesuaikan kedalaman dan kompleksitas materi agar cocok untuk tingkat ${userLevel}. Pastikan konten akurat dan didukung oleh pengetahuan web terkini.`;
+    const userQuery = `Penjelasan mendalam untuk topik: "${topicIdea}"`;
+    const apiKey = "";
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+    const payload = {
+        contents: [{ parts: [{ text: userQuery }] }],
+        tools: [{ "google_search": {} }],
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+    };
+
+    try {
+      const result = await fetchWithRetry(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      console.log("[GEMINI] Respon API diterima untuk Penjelasan.");
+
+      const candidate = result.candidates?.[0];
+      let generatedText = candidate?.content?.parts?.[0]?.text || 'Gagal menghasilkan penjelasan.';
+      
+      let sources = [];
+
+      const groundingMetadata = candidate?.groundingMetadata;
+      if (groundingMetadata && groundingMetadata.groundingAttributions) {
+        sources = groundingMetadata.groundingAttributions.map(attr => ({
+            uri: attr.web?.uri,
+            title: attr.web?.title,
+        })).filter(source => source.uri && source.title);
+      }
+
+      // Tambahkan kembali sumber ke teks yang ditampilkan
+      if (sources.length > 0) {
+        generatedText += "\n\n---\nSumber: ";
+        sources.slice(0, 3).forEach((s, index) => {
+          // Hanya tampilkan 3 sumber utama
+          generatedText += `[${s.title}](${s.uri})${index < 2 && index < sources.length - 1 ? ', ' : ''}`;
+        });
+      }
+
+      setExplanation(generatedText);
+      showToast("Penjelasan Mendalam berhasil dibuat!", "success");
+
+    } catch (error) {
+      console.error('[GEMINI] Error (Explanation):', error);
+      const errorMessage = `Gagal menghasilkan penjelasan. Terjadi kesalahan. Lihat konsol untuk detailnya: ${error.message}`;
+      showToast(errorMessage, "error");
+      setExplanation(errorMessage);
+    } finally {
+      setLoading(false);
+      console.log("[GEMINI] Penjelasan Mendalam selesai. Loading dimatikan.");
+    }
+  }, [topicIdea, userLevel, audioPlayer]);
+
+
+  // Feature 5: Text-to-Speech Generation for Explanation
+  const generateSpeech = async () => {
+    if (!explanation.trim() || explanation.includes('Gagal menghasilkan penjelasan.')) {
+      return showToast("Tidak ada teks penjelasan yang valid untuk diubah menjadi suara.", "error");
+    }
+    
+    if (audioPlayer) {
+        // Cek apakah audio yang sama sedang diputar, jika ya, hentikan saja
+        if (isPlaying) {
+            audioPlayer.pause();
+            setIsPlaying(false);
+            return;
+        }
+        // Hentikan pemutaran sebelumnya jika ada
+        audioPlayer.pause();
+        setAudioPlayer(null);
+    }
+
+    setIsTtsLoading(true);
+
+    // Hapus bagian sumber dari teks sebelum dikirim ke TTS
+    const textToSpeak = explanation.split('--- Sumber:')[0].trim();
+
+    // Menggunakan voice "Kore" karena terdengar formal dan jelas dalam Bahasa Indonesia
+    const systemPrompt = "Bicaralah dengan intonasi yang jelas, profesional, dan tempo yang teratur dalam Bahasa Indonesia.";
+    
+    const apiKey = "";
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`;
+
+    const payload = {
+        contents: [{
+            parts: [{ text: textToSpeak }]
+        }],
+        generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+                voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName: "Kore" }
+                }
+            }
+        },
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+    };
+
+    try {
+        const result = await fetchWithRetry(apiUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+
+        const part = result?.candidates?.[0]?.content?.parts?.[0];
+        const audioData = part?.inlineData?.data;
+        const mimeType = part?.inlineData?.mimeType;
+
+        if (audioData && mimeType && mimeType.startsWith("audio/L16")) {
+            // Ekstrak sample rate dari mimeType (e.g., audio/L16;rate=24000)
+            const rateMatch = mimeType.match(/rate=(\d+)/);
+            const sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000; // Default ke 24000
+            
+            // 1. Konversi Base64 ke ArrayBuffer
+            const pcmDataBuffer = base64ToArrayBuffer(audioData);
+            
+            // 2. Data API adalah signed PCM16 (Int16Array)
+            const pcm16 = new Int16Array(pcmDataBuffer);
+            
+            // 3. Konversi PCM ke Blob WAV
+            const wavBlob = pcmToWav(pcm16, sampleRate);
+            const audioUrl = URL.createObjectURL(wavBlob);
+            
+            // 4. Buat dan putar AudioPlayer
+            const audio = new Audio(audioUrl);
+            audio.onplay = () => setIsPlaying(true);
+            audio.onended = () => {
+                setIsPlaying(false);
+                setAudioPlayer(null); // Bersihkan setelah selesai
+            };
+            audio.onerror = (e) => {
+                console.error("Audio playback error:", e);
+                setIsPlaying(false);
+                showToast("Gagal memutar audio.", "error");
+            };
+            
+            audio.play().catch(e => {
+                console.error("Gagal memutar audio:", e);
+                showToast("Gagal memutar audio (izin browser?).", "error");
+                setIsPlaying(false);
+            });
+
+            setAudioPlayer(audio);
+            showToast("Memutar Penjelasan...", "success");
+
+        } else {
+            throw new Error(`Respons audio tidak valid atau mimeType tidak didukung: ${mimeType}`);
+        }
+
+    } catch (error) {
+        console.error('Gemini API Error (TTS):', error);
+        showToast("Gagal menghasilkan suara. Terjadi kesalahan API.", "error");
+    } finally {
+        setIsTtsLoading(false);
+    }
+  };
+
+  // Feature 6: Generate Flashcards (New Feature)
+  const generateFlashcards = useCallback(async () => {
+    if (!explanation.trim() || explanation.includes('Gagal menghasilkan penjelasan.')) {
+        return showToast("Anda harus membuat Penjelasan Mendalam terlebih dahulu.", "error");
+    }
+    setLoading(true);
+    const currentTab = 'flashcards';
+    setActiveTab(currentTab);
+
+    // Hentikan dan bersihkan audio player yang ada
+    if (audioPlayer) audioPlayer.pause();
+    setIsPlaying(false);
+
+    const systemPrompt = `Anda adalah seorang ahli meringkas materi pelajaran. Berdasarkan teks penjelasan yang diberikan, buatlah 5 poin kunci atau kartu flash (flashcard) yang paling penting. Setiap poin harus berupa kalimat singkat, padat, dan berdiri sendiri. Balas hanya dengan objek JSON yang berisi 5 poin kunci tersebut.`;
+    
+    // Gunakan teks penjelasan yang telah bersih dari sumber sebagai konteks
+    const userQuery = `Buat 5 poin kunci/flashcard dari teks berikut:\n\n---\n${explanation.split('--- Sumber:')[0].trim()}`;
+    
+    const apiKey = "";
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+    const payload = {
+        contents: [{ parts: [{ text: userQuery }] }],
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        generationConfig: {
+            responseMimeType: "application/json",
+            responseSchema: {
+                type: "ARRAY",
+                items: { "type": "STRING", "description": "Poin kunci atau kartu flash." }
+            }
+        }
+    };
+
+    try {
+        const result = await fetchWithRetry(apiUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+
+        const jsonText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (jsonText) {
+            const parsedFlashcards = JSON.parse(jsonText);
+            setFlashcards(parsedFlashcards);
+            showToast("Rangkuman Cepat berhasil dibuat!", "success");
+        } else {
+            throw new Error('Tidak ada respons terstruktur yang diterima.');
+        }
+
+    } catch (error) {
+        console.error('Gemini API Error (Flashcards):', error);
+        const errorMessage = `Gagal menghasilkan Rangkuman Cepat. Lihat konsol untuk detail: ${error.message}`;
+        showToast(errorMessage, "error");
+        setFlashcards([errorMessage]);
+    } finally {
+        setLoading(false);
+    }
+  }, [explanation, audioPlayer]);
+
+
+  // Feature 2: Generate Quizzes (Structured JSON)
+  const generateQuizzes = useCallback(async () => {
+    if (!topicIdea.trim()) return showToast("Masukkan topik terlebih dahulu.", "error");
+    setLoading(true);
+    const currentTab = 'quizzes';
+    setActiveTab(currentTab);
+
+    // Hentikan dan bersihkan audio player yang ada
+    if (audioPlayer) audioPlayer.pause();
+    setIsPlaying(false);
+    
+    // Clear derived content
+    setFlashcards(null);
+
+    const systemPrompt = `Anda adalah pembuat kuis. Berdasarkan topik pengguna, hasilkan 5 soal pilihan ganda (MCQ) dalam Bahasa Indonesia. Sesuaikan tingkat kesulitan kuis agar cocok untuk tingkat ${userLevel}. Setiap pertanyaan harus memiliki tepat 4 opsi (A, B, C, D) dan tentukan huruf jawaban yang benar. Balas hanya dengan objek JSON.`;
+    const userQuery = `Topik untuk Kuis Pilihan Ganda: "${topicIdea}"`;
+    const apiKey = "";
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+    const payload = {
+        contents: [{ parts: [{ text: userQuery }] }],
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        generationConfig: {
+            responseMimeType: "application/json",
+            responseSchema: {
+                type: "ARRAY",
+                items: {
+                    type: "OBJECT",
+                    properties: {
+                        "question": { "type": "STRING", "description": "Teks pertanyaan dalam Bahasa Indonesia." },
+                        "options": {
+                            "type": "ARRAY",
+                            "items": { "type": "STRING", "description": "Opsi pilihan dalam Bahasa Indonesia." }
+                       
